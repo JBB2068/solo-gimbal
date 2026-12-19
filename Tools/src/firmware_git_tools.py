@@ -1,9 +1,12 @@
-import subprocess, os, sys, glob, re
+import subprocess, os, sys, glob, re, shutil
 
 def osGitCommand():
 	# Determine the shell git command based on the current platform
 	# For windows, we assume that the git binary is in the default install location
 	os_git_command = ""
+	# Prefer a git on the PATH (works on every platform, including Python 3)
+	if shutil.which("git"):
+		return "git"
 	if sys.platform.startswith('linux') or sys.platform.startswith('darwin'):
 		os_git_command = "git"
 	elif sys.platform.startswith('win32'):
@@ -46,7 +49,7 @@ def gitIdentity():
 		# Get the current git info
 		cmd = " ".join([os_git_command, "describe", "--tags", "--dirty", "--long"])
 		p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE).stdout
-		git_identity = str(p.read().strip())
+		git_identity = p.read().strip().decode('utf-8', 'replace')
 		p.close()
 	except Exception:
 		pass
@@ -57,11 +60,11 @@ def gitBranch():
 	os_git_command = osGitCommand()
 	cmd = " ".join([os_git_command, "branch", "--list"])
 	p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE).stdout
-	re_branch = re.search(ur"\*\s(.*)\n", str(p.read()))
+	re_branch = re.search(r"\*\s(.*)\n", p.read().decode('utf-8', 'replace'))
 	git_branch = re_branch.group(1)
 	p.close()
-	if re.search(ur"(no branch)", git_branch):
+	if re.search(r"(no branch)", git_branch):
 		git_branch = "no branch"
-	elif re.search(ur"(detached) from [a-f0-9]{7}", git_branch):
+	elif re.search(r"(detached) from [a-f0-9]{7}", git_branch):
 		git_branch = "detached"
 	return git_branch
