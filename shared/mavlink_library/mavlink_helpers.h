@@ -11,6 +11,17 @@
 #define MAVLINK_HELPER
 #endif
 
+/* One payload byte by wire offset (on C2000 two payload bytes share a 16-bit word). */
+#if MAVLINK_C2000
+#define _MAV_GET_PAYLOAD_BYTE(msg, i) mav_get_uint8_t_c2000(&((msg)->payload64[0]), (i))
+#define _MAV_PUT_PAYLOAD_BYTE(msg, i, v) mav_put_uint8_t_c2000(&((msg)->payload64[0]), (i), (v))
+#else
+#define _MAV_GET_PAYLOAD_BYTE(msg, i) (((const uint8_t *)_MAV_PAYLOAD(msg))[i])
+#define _MAV_PUT_PAYLOAD_BYTE(msg, i, v) (((uint8_t *)_MAV_PAYLOAD_NON_CONST(msg))[i] = (uint8_t)(v))
+#endif
+
+MAVLINK_HELPER void mavlink_update_checksum(mavlink_message_t* msg, uint8_t c);
+
 /*
  * Internal function to give access to the channel status for each channel
  */
@@ -75,43 +86,61 @@ MAVLINK_HELPER uint16_t mavlink_finalize_message_chan(mavlink_message_t* msg, ui
 						      uint8_t chan, uint8_t length)
 #endif
 {
-	// This code part is the same for all messages;
-	msg->magic = MAVLINK_STX;
+	mavlink_status_t *status = mavlink_get_channel_status(chan);
+	const int mavlink1 = !(status->flags & MAVLINK_STATUS_FLAG_OUT_MAVLINK2);
+	uint8_t hdr[MAVLINK2_CORE_HEADER_LEN];
+	int hdr_len;
+	int i;
+
 	msg->len = length;
+	msg->incompat_flags = 0;
+	msg->compat_flags = 0;
 	msg->sysid = system_id;
 	msg->compid = component_id;
 	// One sequence number per channel
-	msg->seq = mavlink_get_channel_status(chan)->current_tx_seq;
-	mavlink_get_channel_status(chan)->current_tx_seq = mavlink_get_channel_status(chan)->current_tx_seq+1;
-#if !MAVLINK_C2000
-	msg->checksum = crc_calculate(((const uint8_t*)(msg)) + 3, MAVLINK_CORE_HEADER_LEN);
-	crc_accumulate_buffer(&msg->checksum, _MAV_PAYLOAD(msg), msg->len);
-#else
-	//TODO: Offset was originally 3 to skip 3 bytes (2 bytes of checksum and 1 byte of magic), changing it to 2 to skip the same
-    // amount of data on C2000.  2 will skip two words, 1st word is 16-bit checksum, 2nd word is 8-bit magic in lower half of machine word
-    // The rest of the core header is all 8-bit numbers stored in the lower half of machine words, so the MAVLINK_CORE_HEADER_LEN offset is
-    // still correct
-    msg->checksum = crc_calculate_c2000(((const uint8_t*)(msg)) + 2, MAVLINK_CORE_HEADER_LEN);
-    crc_accumulate_msg_payload_c2000(&msg->checksum, &(msg->payload64[0]), msg->len);
-#endif
+	msg->seq = status->current_tx_seq;
+	status->current_tx_seq = status->current_tx_seq + 1;
+
+	if (mavlink1) {
+		msg->magic = MAVLINK_STX_MAVLINK1;
+		hdr[0] = msg->len;
+		hdr[1] = msg->seq;
+		hdr[2] = msg->sysid;
+		hdr[3] = msg->compid;
+		hdr[4] = (uint8_t)(msg->msgid & 0xFF);
+		hdr_len = MAVLINK_CORE_HEADER_LEN;
+	} else {
+		msg->magic = MAVLINK_STX_MAVLINK2;
+		// MAVLink2 drops trailing zero bytes of the payload (at least one byte stays)
+		while (msg->len > 1 && _MAV_GET_PAYLOAD_BYTE(msg, msg->len - 1) == 0) {
+			msg->len--;
+		}
+		hdr[0] = msg->len;
+		hdr[1] = msg->incompat_flags;
+		hdr[2] = msg->compat_flags;
+		hdr[3] = msg->seq;
+		hdr[4] = msg->sysid;
+		hdr[5] = msg->compid;
+		hdr[6] = (uint8_t)(msg->msgid & 0xFF);
+		hdr[7] = (uint8_t)((msg->msgid >> 8) & 0xFF);
+		hdr[8] = (uint8_t)((msg->msgid >> 16) & 0xFF);
+		hdr_len = MAVLINK2_CORE_HEADER_LEN;
+	}
+
+	crc_init(&msg->checksum);
+	for (i = 0; i < hdr_len; i++) {
+		mavlink_update_checksum(msg, hdr[i]);
+	}
+	for (i = 0; i < msg->len; i++) {
+		mavlink_update_checksum(msg, _MAV_GET_PAYLOAD_BYTE(msg, i));
+	}
 #if MAVLINK_CRC_EXTRA
-#if !MAVLINK_C2000
-	crc_accumulate(crc_extra, &msg->checksum);
-#else
-    crc_accumulate_c2000(crc_extra, &msg->checksum);
+	mavlink_update_checksum(msg, crc_extra);
 #endif
-#endif
+	msg->ck[0] = (uint8_t)(msg->checksum & 0xFF);
+	msg->ck[1] = (uint8_t)((msg->checksum >> 8) & 0xFF);
 
-#if !MAVLINK_C2000
-	mavlink_ck_a(msg) = (uint8_t)(msg->checksum & 0xFF);
-	mavlink_ck_b(msg) = (uint8_t)(msg->checksum >> 8);
-#else
-	// Insert the checksum into the message payload for C2000 memory alignment
-	mav_put_uint8_t_c2000(&(msg->payload64[0]), msg->len, ((msg->checksum >> 8) & 0x00FF));
-	mav_put_uint8_t_c2000(&(msg->payload64[0]), msg->len + 1, (msg->checksum & 0x00FF));
-#endif
-
-	return length + MAVLINK_NUM_NON_PAYLOAD_BYTES;
+	return msg->len + (mavlink1 ? MAVLINK_NUM_NON_PAYLOAD_BYTES : MAVLINK2_NUM_NON_PAYLOAD_BYTES);
 }
 
 
@@ -196,29 +225,40 @@ MAVLINK_HELPER void _mavlink_resend_uart(mavlink_channel_t chan, const mavlink_m
  */
 MAVLINK_HELPER uint16_t mavlink_msg_to_send_buffer(uint8_t *buffer, const mavlink_message_t *msg)
 {
-#if !MAVLINK_C2000
-	memcpy(buffer, (const uint8_t *)&msg->magic, MAVLINK_NUM_HEADER_BYTES + (uint16_t)msg->len);
-#else
-	// Transfer the header to the buffer
+	// One output byte per buffer element (a 16-bit word on C2000), as the UART code expects
+	int hdr_len;
+	int i;
+	uint8_t *ck;
+
 	buffer[0] = msg->magic;
 	buffer[1] = msg->len;
-	buffer[2] = msg->seq;
-	buffer[3] = msg->sysid;
-	buffer[4] = msg->compid;
-	buffer[5] = msg->msgid;
-	int payload_bytes_packed = 0;
-	while (payload_bytes_packed < msg->len) {
-	    buffer[payload_bytes_packed + MAVLINK_NUM_HEADER_BYTES] = mav_get_uint8_t_c2000((void*)(&(msg->payload64[0])), payload_bytes_packed);
-	    payload_bytes_packed++;
+	if (msg->magic == MAVLINK_STX_MAVLINK1) {
+		buffer[2] = msg->seq;
+		buffer[3] = msg->sysid;
+		buffer[4] = msg->compid;
+		buffer[5] = (uint8_t)(msg->msgid & 0xFF);
+		hdr_len = MAVLINK_NUM_HEADER_BYTES;
+	} else {
+		// outgoing frames are never signed, so the signed flag is cleared
+		buffer[2] = msg->incompat_flags & ~MAVLINK_IFLAG_SIGNED;
+		buffer[3] = msg->compat_flags;
+		buffer[4] = msg->seq;
+		buffer[5] = msg->sysid;
+		buffer[6] = msg->compid;
+		buffer[7] = (uint8_t)(msg->msgid & 0xFF);
+		buffer[8] = (uint8_t)((msg->msgid >> 8) & 0xFF);
+		buffer[9] = (uint8_t)((msg->msgid >> 16) & 0xFF);
+		hdr_len = MAVLINK2_NUM_HEADER_BYTES;
 	}
-#endif
+	for (i = 0; i < msg->len; i++) {
+		buffer[hdr_len + i] = _MAV_GET_PAYLOAD_BYTE(msg, i);
+	}
 
-	uint8_t *ck = buffer + (MAVLINK_NUM_HEADER_BYTES + (uint16_t)msg->len);
-
+	ck = buffer + (hdr_len + (uint16_t)msg->len);
 	ck[0] = (uint8_t)(msg->checksum & 0xFF);
-	ck[1] = (uint8_t)(msg->checksum >> 8);
+	ck[1] = (uint8_t)((msg->checksum >> 8) & 0xFF);
 
-	return MAVLINK_NUM_NON_PAYLOAD_BYTES + (uint16_t)msg->len;
+	return hdr_len + MAVLINK_NUM_CHECKSUM_BYTES + (uint16_t)msg->len;
 }
 
 union __mavlink_bitfield {
@@ -309,25 +349,28 @@ MAVLINK_HELPER uint8_t mavlink_frame_char_buffer(mavlink_message_t* rxmsg,
 #endif
 #endif
 
-	int bufferIndex = 0;
-
 	status->msg_received = MAVLINK_FRAMING_INCOMPLETE;
 
 	switch (status->parse_state)
 	{
 	case MAVLINK_PARSE_STATE_UNINIT:
 	case MAVLINK_PARSE_STATE_IDLE:
-		if (c == MAVLINK_STX)
+		if (c == MAVLINK_STX_MAVLINK1 || c == MAVLINK_STX_MAVLINK2)
 		{
 			status->parse_state = MAVLINK_PARSE_STATE_GOT_STX;
 			rxmsg->len = 0;
 			rxmsg->magic = c;
+			rxmsg->incompat_flags = 0;
+			rxmsg->compat_flags = 0;
+			rxmsg->msgid = 0;
+			// MAVLink2 senders drop trailing zero bytes, so the payload starts out zeroed
+			memset(rxmsg->payload64, 0, sizeof(rxmsg->payload64));
 			mavlink_start_checksum(rxmsg);
 		}
 		break;
 
 	case MAVLINK_PARSE_STATE_GOT_STX:
-			if (status->msg_received 
+			if (status->msg_received
 /* Support shorter buffers than the
    default maximum packet size */
 #if (MAVLINK_MAX_PAYLOAD_LEN < 255)
@@ -346,11 +389,36 @@ MAVLINK_HELPER uint8_t mavlink_frame_char_buffer(mavlink_message_t* rxmsg,
 			rxmsg->len = c;
 			status->packet_idx = 0;
 			mavlink_update_checksum(rxmsg, c);
-			status->parse_state = MAVLINK_PARSE_STATE_GOT_LENGTH;
+			if (rxmsg->magic == MAVLINK_STX_MAVLINK2) {
+				status->parse_state = MAVLINK_PARSE_STATE_GOT_LENGTH;
+			} else {
+				// MAVLink1 has no flag bytes: the next byte is the sequence number
+				status->parse_state = MAVLINK_PARSE_STATE_GOT_COMPAT_FLAGS;
+			}
 		}
 		break;
 
 	case MAVLINK_PARSE_STATE_GOT_LENGTH:
+		// MAVLink2 only
+		rxmsg->incompat_flags = c;
+		if ((c & ~MAVLINK_IFLAG_MASK) != 0) {
+			// a flag we do not understand: the frame cannot be parsed
+			status->parse_error++;
+			status->parse_state = MAVLINK_PARSE_STATE_IDLE;
+			break;
+		}
+		mavlink_update_checksum(rxmsg, c);
+		status->parse_state = MAVLINK_PARSE_STATE_GOT_INCOMPAT_FLAGS;
+		break;
+
+	case MAVLINK_PARSE_STATE_GOT_INCOMPAT_FLAGS:
+		// MAVLink2 only
+		rxmsg->compat_flags = c;
+		mavlink_update_checksum(rxmsg, c);
+		status->parse_state = MAVLINK_PARSE_STATE_GOT_COMPAT_FLAGS;
+		break;
+
+	case MAVLINK_PARSE_STATE_GOT_COMPAT_FLAGS:
 		rxmsg->seq = c;
 		mavlink_update_checksum(rxmsg, c);
 		status->parse_state = MAVLINK_PARSE_STATE_GOT_SEQ;
@@ -370,32 +438,46 @@ MAVLINK_HELPER uint8_t mavlink_frame_char_buffer(mavlink_message_t* rxmsg,
 
 	case MAVLINK_PARSE_STATE_GOT_COMPID:
 #ifdef MAVLINK_CHECK_MESSAGE_LENGTH
-	        if (rxmsg->len != MAVLINK_MESSAGE_LENGTH(c))
+		// only MAVLink1 lengths are fixed; MAVLink2 payloads may be trimmed
+		if (rxmsg->magic == MAVLINK_STX_MAVLINK1 && rxmsg->len != MAVLINK_MESSAGE_LENGTH(c))
 		{
 			status->parse_error++;
 			status->parse_state = MAVLINK_PARSE_STATE_IDLE;
 			break;
-	    }
+		}
 #endif
 		rxmsg->msgid = c;
 		mavlink_update_checksum(rxmsg, c);
-		if (rxmsg->len == 0)
-		{
+		if (rxmsg->magic == MAVLINK_STX_MAVLINK2) {
+			status->parse_state = MAVLINK_PARSE_STATE_GOT_MSGID1;
+		} else if (rxmsg->len == 0) {
 			status->parse_state = MAVLINK_PARSE_STATE_GOT_PAYLOAD;
+		} else {
+			status->parse_state = MAVLINK_PARSE_STATE_GOT_MSGID;
 		}
-		else
-		{
+		break;
+
+	case MAVLINK_PARSE_STATE_GOT_MSGID1:
+		// MAVLink2 only
+		rxmsg->msgid |= ((uint32_t)c) << 8;
+		mavlink_update_checksum(rxmsg, c);
+		status->parse_state = MAVLINK_PARSE_STATE_GOT_MSGID2;
+		break;
+
+	case MAVLINK_PARSE_STATE_GOT_MSGID2:
+		// MAVLink2 only
+		rxmsg->msgid |= ((uint32_t)c) << 16;
+		mavlink_update_checksum(rxmsg, c);
+		if (rxmsg->len == 0) {
+			status->parse_state = MAVLINK_PARSE_STATE_GOT_PAYLOAD;
+		} else {
 			status->parse_state = MAVLINK_PARSE_STATE_GOT_MSGID;
 		}
 		break;
 
 	case MAVLINK_PARSE_STATE_GOT_MSGID:
-#if !MAVLINK_C2000
-		_MAV_PAYLOAD_NON_CONST(rxmsg)[status->packet_idx++] = (char)c;
-#else
-	    mav_put_uint8_t_c2000(&(rxmsg->payload64[0]), status->packet_idx++, c);
-#endif
-
+		_MAV_PUT_PAYLOAD_BYTE(rxmsg, status->packet_idx, c);
+		status->packet_idx++;
 		mavlink_update_checksum(rxmsg, c);
 		if (status->packet_idx == rxmsg->len)
 		{
@@ -405,53 +487,65 @@ MAVLINK_HELPER uint8_t mavlink_frame_char_buffer(mavlink_message_t* rxmsg,
 
 	case MAVLINK_PARSE_STATE_GOT_PAYLOAD:
 #if MAVLINK_CRC_EXTRA
-		mavlink_update_checksum(rxmsg, MAVLINK_MESSAGE_CRC(rxmsg->msgid));
+		// CRC_EXTRA is only known for the 256 MAVLink1-range ids this library carries
+		mavlink_update_checksum(rxmsg, (rxmsg->msgid < 256) ? MAVLINK_MESSAGE_CRC(rxmsg->msgid) : 0);
 #endif
+		rxmsg->ck[0] = c;
 		if (c != (rxmsg->checksum & 0xFF)) {
 			status->parse_state = MAVLINK_PARSE_STATE_GOT_BAD_CRC1;
 		} else {
 			status->parse_state = MAVLINK_PARSE_STATE_GOT_CRC1;
 		}
-#if !MAVLINK_C2000
-        _MAV_PAYLOAD_NON_CONST(rxmsg)[status->packet_idx] = (char)c;
-#else
-        mav_put_uint8_t_c2000(&(rxmsg->payload64[0]), status->packet_idx, c);
-#endif
 		break;
 
 	case MAVLINK_PARSE_STATE_GOT_CRC1:
 	case MAVLINK_PARSE_STATE_GOT_BAD_CRC1:
-		if (status->parse_state == MAVLINK_PARSE_STATE_GOT_BAD_CRC1 || c != (rxmsg->checksum >> 8)) {
+		rxmsg->ck[1] = c;
+		if (status->parse_state == MAVLINK_PARSE_STATE_GOT_BAD_CRC1 || c != ((rxmsg->checksum >> 8) & 0xFF)) {
 			// got a bad CRC message
 			status->msg_received = MAVLINK_FRAMING_BAD_CRC;
 		} else {
 			// Successfully got message
 			status->msg_received = MAVLINK_FRAMING_OK;
-        }
-        status->parse_state = MAVLINK_PARSE_STATE_IDLE;
-#if !MAVLINK_C2000
-        _MAV_PAYLOAD_NON_CONST(rxmsg)[status->packet_idx+1] = (char)c;
-#else
-        mav_put_uint8_t_c2000(&(rxmsg->payload64[0]), status->packet_idx + 1, c);
-#endif
-        memcpy(r_message, rxmsg, sizeof(mavlink_message_t));
+		}
+		status->parse_state = MAVLINK_PARSE_STATE_IDLE;
+		if (rxmsg->magic == MAVLINK_STX_MAVLINK2 && (rxmsg->incompat_flags & MAVLINK_IFLAG_SIGNED)) {
+			// skip the signature, then report the frame
+			status->signature_wait = MAVLINK_SIGNATURE_BLOCK_LEN;
+			status->pending_result = status->msg_received;
+			status->msg_received = MAVLINK_FRAMING_INCOMPLETE;
+			status->parse_state = MAVLINK_PARSE_STATE_SIGNATURE_WAIT;
+		} else {
+			memcpy(r_message, rxmsg, sizeof(mavlink_message_t));
+		}
+		break;
+
+	case MAVLINK_PARSE_STATE_SIGNATURE_WAIT:
+		status->signature_wait--;
+		if (status->signature_wait == 0) {
+			// signatures are not checked
+			status->msg_received = status->pending_result;
+			status->parse_state = MAVLINK_PARSE_STATE_IDLE;
+			memcpy(r_message, rxmsg, sizeof(mavlink_message_t));
+		}
 		break;
 	}
 
-	bufferIndex++;
 	// If a message has been sucessfully decoded, check index
 	if (status->msg_received == MAVLINK_FRAMING_OK)
 	{
-		//while(status->current_seq != rxmsg->seq)
-		//{
-		//	status->packet_rx_drop_count++;
-		//               status->current_seq++;
-		//}
 		status->current_rx_seq = rxmsg->seq;
 		// Initial condition: If no packet has been received so far, drop count is undefined
 		if (status->packet_rx_success_count == 0) status->packet_rx_drop_count = 0;
 		// Count this packet as received
 		status->packet_rx_success_count++;
+		if (rxmsg->magic == MAVLINK_STX_MAVLINK1) {
+			status->flags |= MAVLINK_STATUS_FLAG_IN_MAVLINK1;
+		} else {
+			// the other end speaks MAVLink2: answer in MAVLink2 from now on
+			status->flags &= ~MAVLINK_STATUS_FLAG_IN_MAVLINK1;
+			status->flags |= MAVLINK_STATUS_FLAG_OUT_MAVLINK2;
+		}
 	}
 
 	r_message->len = rxmsg->len; // Provide visibility on how far we are into current msg
@@ -460,6 +554,7 @@ MAVLINK_HELPER uint8_t mavlink_frame_char_buffer(mavlink_message_t* rxmsg,
 	r_mavlink_status->current_rx_seq = status->current_rx_seq+1;
 	r_mavlink_status->packet_rx_success_count = status->packet_rx_success_count;
 	r_mavlink_status->packet_rx_drop_count = status->parse_error;
+	r_mavlink_status->flags = status->flags;
 	status->parse_error = 0;
 
 	if (status->msg_received == MAVLINK_FRAMING_BAD_CRC) {
@@ -470,7 +565,7 @@ MAVLINK_HELPER uint8_t mavlink_frame_char_buffer(mavlink_message_t* rxmsg,
 		  mavlink_msg_to_send_buffer() won't overwrite the
 		  checksum
 		 */
-		r_message->checksum = _MAV_PAYLOAD(rxmsg)[status->packet_idx] | (_MAV_PAYLOAD(rxmsg)[status->packet_idx+1]<<8);
+		r_message->checksum = rxmsg->ck[0] | (rxmsg->ck[1] << 8);
 	}
 
 	return status->msg_received;
@@ -577,10 +672,15 @@ MAVLINK_HELPER uint8_t mavlink_parse_char(uint8_t chan, uint8_t c, mavlink_messa
 	    status->parse_error++;
 	    status->msg_received = MAVLINK_FRAMING_INCOMPLETE;
 	    status->parse_state = MAVLINK_PARSE_STATE_IDLE;
-	    if (c == MAVLINK_STX)
+	    if (c == MAVLINK_STX_MAVLINK1 || c == MAVLINK_STX_MAVLINK2)
 	    {
 		    status->parse_state = MAVLINK_PARSE_STATE_GOT_STX;
 		    rxmsg->len = 0;
+		    rxmsg->magic = c;
+		    rxmsg->incompat_flags = 0;
+		    rxmsg->compat_flags = 0;
+		    rxmsg->msgid = 0;
+		    memset(rxmsg->payload64, 0, sizeof(rxmsg->payload64));
 		    mavlink_start_checksum(rxmsg);
 	    }
 	    return 0;

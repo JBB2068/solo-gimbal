@@ -27,7 +27,27 @@
 #define MAVLINK_NUM_CHECKSUM_BYTES 2
 #define MAVLINK_NUM_NON_PAYLOAD_BYTES (MAVLINK_NUM_HEADER_BYTES + MAVLINK_NUM_CHECKSUM_BYTES)
 
-#define MAVLINK_MAX_PACKET_LEN (MAVLINK_MAX_PAYLOAD_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES) ///< Maximum packet length
+/*
+ * MAVLink2 framing (Solo MAVLink2 migration). The library sends MAVLink1 until it has
+ * received a good MAVLink2 frame on a channel, then sends MAVLink2 on that channel, and it
+ * always accepts both. MAVLink2 signing is not supported: signed frames are accepted and
+ * their signature is skipped, and outgoing frames are never signed.
+ */
+#define MAVLINK_STX_MAVLINK1 0xFE
+#define MAVLINK_STX_MAVLINK2 0xFD
+#define MAVLINK2_CORE_HEADER_LEN 9  ///< len, incompat_flags, compat_flags, seq, sysid, compid, msgid (3 bytes)
+#define MAVLINK2_NUM_HEADER_BYTES (MAVLINK2_CORE_HEADER_LEN + 1)
+#define MAVLINK2_NUM_NON_PAYLOAD_BYTES (MAVLINK2_NUM_HEADER_BYTES + MAVLINK_NUM_CHECKSUM_BYTES)
+#define MAVLINK_SIGNATURE_BLOCK_LEN 13
+#define MAVLINK_IFLAG_SIGNED 0x01
+#define MAVLINK_IFLAG_MASK   0x01   ///< incompat flags we understand
+
+/* mavlink_status_t.flags */
+#define MAVLINK_STATUS_FLAG_IN_MAVLINK1  0x01 ///< last frame received was MAVLink1
+#define MAVLINK_STATUS_FLAG_OUT_MAVLINK2 0x80 ///< send MAVLink2 (set once a MAVLink2 frame is received)
+
+/* Largest frame we send or parse (MAVLink2 without signature). */
+#define MAVLINK_MAX_PACKET_LEN (MAVLINK_MAX_PAYLOAD_LEN + MAVLINK2_NUM_NON_PAYLOAD_BYTES) ///< Maximum packet length
 
 #define MAVLINK_MSG_ID_EXTENDED_MESSAGE 255
 #define MAVLINK_EXTENDED_HEADER_LEN 14
@@ -116,13 +136,16 @@ typedef struct __mavlink_system {
 MAVPACKED(
 typedef struct __mavlink_message {
 	uint16_t checksum; ///< sent at end of packet
-	uint8_t magic;   ///< protocol magic marker
-	uint8_t len;     ///< Length of payload
+	uint8_t magic;   ///< protocol magic marker (MAVLINK_STX_MAVLINK1 or MAVLINK_STX_MAVLINK2)
+	uint8_t len;     ///< Length of payload (MAVLink2: after trailing zeros are trimmed)
+	uint8_t incompat_flags; ///< MAVLink2 only
+	uint8_t compat_flags;   ///< MAVLink2 only
 	uint8_t seq;     ///< Sequence of packet
 	uint8_t sysid;   ///< ID of message sender system/aircraft
 	uint8_t compid;  ///< ID of the message sender component
-	uint8_t msgid;   ///< ID of message in payload
+	uint32_t msgid;  ///< ID of message in payload (24 bits in MAVLink2)
 	uint64_t payload64[(MAVLINK_MAX_PAYLOAD_LEN+MAVLINK_NUM_CHECKSUM_BYTES+7)/8];
+	uint8_t ck[2];   ///< checksum bytes as received on the wire
 }) mavlink_message_t;
 
 MAVPACKED(
@@ -168,9 +191,9 @@ typedef struct __mavlink_message_info {
 #define _MAV_PAYLOAD(msg) ((const char *)(&((msg)->payload64[0])))
 #define _MAV_PAYLOAD_NON_CONST(msg) ((char *)(&((msg)->payload64[0])))
 
-// checksum is immediately after the payload bytes
-#define mavlink_ck_a(msg) *((msg)->len + (uint8_t *)_MAV_PAYLOAD_NON_CONST(msg))
-#define mavlink_ck_b(msg) *(((msg)->len+(uint16_t)1) + (uint8_t *)_MAV_PAYLOAD_NON_CONST(msg))
+// checksum bytes as received (kept beside the payload, not in it)
+#define mavlink_ck_a(msg) ((msg)->ck[0])
+#define mavlink_ck_b(msg) ((msg)->ck[1])
 
 typedef enum {
     MAVLINK_COMM_0,
@@ -203,7 +226,12 @@ typedef enum {
     MAVLINK_PARSE_STATE_GOT_MSGID,
     MAVLINK_PARSE_STATE_GOT_PAYLOAD,
     MAVLINK_PARSE_STATE_GOT_CRC1,
-    MAVLINK_PARSE_STATE_GOT_BAD_CRC1
+    MAVLINK_PARSE_STATE_GOT_BAD_CRC1,
+    MAVLINK_PARSE_STATE_GOT_INCOMPAT_FLAGS, ///< MAVLink2
+    MAVLINK_PARSE_STATE_GOT_COMPAT_FLAGS,   ///< MAVLink2
+    MAVLINK_PARSE_STATE_GOT_MSGID1,         ///< MAVLink2: first msgid byte
+    MAVLINK_PARSE_STATE_GOT_MSGID2,         ///< MAVLink2: second msgid byte
+    MAVLINK_PARSE_STATE_SIGNATURE_WAIT      ///< MAVLink2: skipping a signature
 } mavlink_parse_state_t; ///< The state machine for the comm parser
 
 typedef enum {
@@ -222,6 +250,9 @@ typedef struct __mavlink_status {
     uint8_t current_tx_seq;             ///< Sequence number of last packet sent
     uint16_t packet_rx_success_count;   ///< Received packets
     uint16_t packet_rx_drop_count;      ///< Number of packet drops
+    uint8_t flags;                      ///< MAVLINK_STATUS_FLAG_*
+    uint8_t signature_wait;             ///< MAVLink2 signature bytes still to skip
+    uint8_t pending_result;             ///< framing result held while a signature is skipped
 } mavlink_status_t;
 
 #define MAVLINK_BIG_ENDIAN 0

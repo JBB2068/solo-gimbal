@@ -91,7 +91,7 @@
  */
 static inline uint16_t mavlink_msg_get_send_buffer_length(const mavlink_message_t* msg)
 {
-	return msg->len + MAVLINK_NUM_NON_PAYLOAD_BYTES;
+	return msg->len + (msg->magic == MAVLINK_STX_MAVLINK1 ? MAVLINK_NUM_NON_PAYLOAD_BYTES : MAVLINK2_NUM_NON_PAYLOAD_BYTES);
 }
 
 #if MAVLINK_NEED_BYTE_SWAP
