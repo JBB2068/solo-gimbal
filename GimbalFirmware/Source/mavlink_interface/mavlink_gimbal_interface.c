@@ -52,6 +52,23 @@ extern float send_torques;
 
 #define DATA_TRANSMISSION_HANDSHAKE_SIZE_MAGIC  0x42AA5542
 
+#ifdef GIMBAL_MAVLINK_SELF_RESCUE
+/*
+ * Self-rescue for test images (Solo MAVLink2 migration). If this image has heard
+ * plenty of MAVLink-looking traffic but has never decoded one good frame since it
+ * booted, it can't talk to the autopilot, and so the iMX6 can't send it the command
+ * that starts a firmware update. Then it erases its own image, as a firmware update
+ * would, and resets: the bootloader finds no valid image and waits for a new one
+ * over MAVLink, so the gimbal can be reflashed without a JTAG probe.
+ * Nothing happens while the serial line is quiet (gimbal on the bench, autopilot off).
+ */
+#define SELF_RESCUE_AFTER_MS     60000UL ///< no good frame for this long after boot
+#define SELF_RESCUE_MIN_STX      500     ///< and at least this many STX bytes seen
+static int rescue_stx_seen = 0;
+static int rescue_heard_good = 0;   ///< latched: a good frame was decoded since boot
+static void check_self_rescue(void);
+#endif
+
 void init_mavlink() {
 	// Reset the gimbal's communication channel so the parse state machine starts out in a known state
 	mavlink_reset_channel_status(MAVLINK_COMM_0);
@@ -101,15 +118,40 @@ static void handle_data_transmission_handshake(mavlink_message_t *msg)
 	}
 }
 
+#ifdef GIMBAL_MAVLINK_SELF_RESCUE
+static void check_self_rescue(void)
+{
+	if (!rescue_heard_good && rescue_stx_seen >= SELF_RESCUE_MIN_STX && millis() > SELF_RESCUE_AFTER_MS) {
+		// the same steps as a firmware update request
+		power_down_motor();
+		cand_tx_command(CAND_ID_ALL_AXES, CAND_CMD_RESET);
+		erase_our_flash();
+		watchdog_immediate_reset();
+	}
+}
+#endif
+
 static void process_mavlink_input(MavlinkGimbalInfo* mavlink_info, MotorDriveParms* md_parms) {
 	static mavlink_message_t received_msg;
 	mavlink_status_t parse_status;
 
+#ifdef GIMBAL_MAVLINK_SELF_RESCUE
+	check_self_rescue();
+#endif
+
 	while (uart_chars_available() > 0) {
 		uint8_t c = uart_get_char();
+#ifdef GIMBAL_MAVLINK_SELF_RESCUE
+		if ((c == MAVLINK_STX_MAVLINK1 || c == MAVLINK_STX_MAVLINK2) && rescue_stx_seen < SELF_RESCUE_MIN_STX) {
+			rescue_stx_seen++;
+		}
+#endif
 		if (mavlink_parse_char(MAVLINK_COMM_0, c, &received_msg,
 				&parse_status)) {
 			messages_received++;
+#ifdef GIMBAL_MAVLINK_SELF_RESCUE
+			rescue_heard_good = 1;
+#endif
 			switch (received_msg.msgid) {
 			case MAVLINK_MSG_ID_HEARTBEAT:
 				heartbeats_received++;
